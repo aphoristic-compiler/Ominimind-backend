@@ -6,15 +6,20 @@ FastAPI application: CORS, DB pool, and all API endpoints.
 import json
 import logging
 import os
+import io
 from contextlib import contextmanager
 from typing import Any, Generator, List, Optional
 
 import psycopg2
 import psycopg2.extras
 from psycopg2.pool import SimpleConnectionPool
-from fastapi import FastAPI, HTTPException, Query, status
+# ⚠️ Added File and UploadFile modules here
+from fastapi import FastAPI, HTTPException, Query, status, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+
+import pypdf
+import docx
 
 import ai_service
 
@@ -46,7 +51,8 @@ app.add_middleware(
         "http://localhost:3000",
         "http://localhost:5173",
         "https://*.vercel.app",
-        "https://*.v0.dev","https://omnimind-frontend-production.up.railway.app",
+        "https://*.v0.dev",
+        "https://omnimind-frontend-production.up.railway.app",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -100,11 +106,6 @@ def get_db_connection() -> Generator[psycopg2.extensions.connection, None, None]
 # ---------------------------------------------------------------------------
 # Pydantic Request / Response Schemas
 # ---------------------------------------------------------------------------
-class MaterialCreateRequest(BaseModel):
-    title: str = Field(..., min_length=1, max_length=500, description="Document title.")
-    content: str = Field(..., min_length=1, description="Full document body.")
-
-
 class MaterialResponse(BaseModel):
     id: int
     title: str
@@ -134,7 +135,7 @@ class DashboardStats(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Helper: safely parse tags column (stored as JSON array in Postgres)
+# Helpers: File Parsing & Tag Extraction
 # ---------------------------------------------------------------------------
 def _parse_tags(raw: Any) -> List[str]:
     if isinstance(raw, list):
@@ -147,34 +148,55 @@ def _parse_tags(raw: Any) -> List[str]:
     return []
 
 
+def _extract_text_from_bytes(file_bytes: bytes, filename: str) -> str:
+    """Parses binary document bytes into clean text strings depending on extension."""
+    ext = filename.split(".")[-1].lower()
+    
+    if ext == "txt":
+        return file_bytes.decode("utf-8", errors="ignore")
+        
+    elif ext == "pdf":
+        text = ""
+        pdf_reader = pypdf.PdfReader(io.BytesIO(file_bytes))
+        for page in pdf_reader.pages:
+            page_text = page.extract_text()
+            if page_text:
+                text += page_text + "\n"
+        return text
+        
+    elif ext in ["docx", "doc"]:
+        doc = docx.Document(io.BytesIO(file_bytes))
+        return "\n".join([paragraph.text for paragraph in doc.paragraphs])
+        
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, 
+            detail=f"Unsupported format extensions for file: {filename}"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
 
 @app.post(
     "/api/materials",
-    response_model=MaterialResponse,
+    response_model=List[MaterialResponse],
     status_code=status.HTTP_201_CREATED,
-    summary="Upload and auto-classify a new knowledge document.",
+    summary="Upload and auto-classify multiple knowledge documents simultaneously.",
 )
-def create_material(payload: MaterialCreateRequest) -> MaterialResponse:
+async def create_materials(files: List[UploadFile] = File(...)) -> List[MaterialResponse]:
     """
-    Automated Upload Pipeline:
-    1. Analyse content with AI (category, tags, summary).
-    2. Generate a 1536-dim vector embedding.
-    3. Persist all fields to PostgreSQL.
-    4. Return the newly created record (embedding excluded).
+    Automated Batch Upload Pipeline:
+    1. Loop through all incoming multipart upload files.
+    2. Extract raw text according to extension configuration (.pdf, .docx, .txt).
+    3. Analyse content with AI services (category, tags, summary).
+    4. Generate a 1536-dim vector semantic embedding block.
+    5. Persist items sequentially to your Postgres instance.
     """
-    logger.info("POST /api/materials — title='%s'", payload.title)
+    logger.info("POST /api/materials — Processing batch upload of %d files", len(files))
+    saved_records = []
 
-    # Step 1 — AI analysis (graceful degradation built into ai_service)
-    metadata = ai_service.analyze_content(payload.title, payload.content)
-
-    # Step 2 — Vector embedding
-    combined_text = f"{payload.title}\n\n{payload.content}"
-    embedding: List[float] = ai_service.generate_embedding(combined_text)
-
-    # Step 3 — Persist
     insert_sql = """
         INSERT INTO materials
             (title, content, category, tags, summary, embedding, is_user_contribution)
@@ -183,33 +205,62 @@ def create_material(payload: MaterialCreateRequest) -> MaterialResponse:
         RETURNING id, title, content, category, tags, summary, views, is_user_contribution;
     """
 
-    try:
-        with get_db_connection() as conn:
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                cur.execute(
-                    insert_sql,
-                    (
-                        payload.title,
-                        payload.content,
-                        metadata.category,
-                        json.dumps(metadata.tags),
-                        metadata.summary,
-                        embedding,  # psycopg2 will serialise as Postgres array literal
-                        True,
-                    ),
-                )
-                row = dict(cur.fetchone())
-                conn.commit()
-    except psycopg2.Error as exc:
-        logger.error("Database error during material insert: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to persist material. Please try again.",
-        ) from exc
+    for file_payload in files:
+        filename = file_payload.filename or "Untitled Document"
+        logger.info("Processing file in pipeline stream: %s", filename)
 
-    row["tags"] = _parse_tags(row.get("tags"))
-    logger.info("Material created — id=%s, category='%s'", row["id"], row["category"])
-    return MaterialResponse(**row)
+        try:
+            # Step 1 — Extract document text content safely
+            raw_bytes = await file_payload.read()
+            extracted_text = _extract_text_from_bytes(raw_bytes, filename)
+
+            if not extracted_text.strip():
+                logger.warning("Skipping empty document resource: %s", filename)
+                continue
+
+            # Step 2 — Run through structural AI classification
+            metadata = ai_service.analyze_content(filename, extracted_text)
+
+            # Step 3 — Construct vector parameters
+            combined_text = f"{filename}\n\n{extracted_text}"
+            embedding: List[float] = ai_service.generate_embedding(combined_text)
+
+            # Step 4 — Run persistent entry transaction loop
+            with get_db_connection() as conn:
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute(
+                        insert_sql,
+                        (
+                            filename,
+                            extracted_text,
+                            metadata.category,
+                            json.dumps(metadata.tags),
+                            metadata.summary,
+                            embedding,
+                            True,
+                        ),
+                    )
+                    row = dict(cur.fetchone())
+                    conn.commit()
+
+            row["tags"] = _parse_tags(row.get("tags"))
+            saved_records.append(MaterialResponse(**row))
+            logger.info("Material chunk verified and saved: id=%s", row["id"])
+
+        except psycopg2.Error as db_err:
+            logger.error("Database connection failure context drop during %s process: %s", filename, db_err)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed database transaction mapping record for item {filename}",
+            ) from db_err
+        except Exception as general_err:
+            logger.error("Unexpected handler exception filtering item %s: %s", filename, general_err)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Error parsing text context from item: {filename}. Ensure file integrity.",
+            ) from general_err
+
+    return saved_records
 
 
 @app.get(
@@ -221,12 +272,6 @@ def search_materials(
     query: str = Query(..., min_length=1, description="Natural language search query."),
     limit: int = Query(default=5, ge=1, le=50, description="Maximum results to return."),
 ) -> List[SearchResultItem]:
-    """
-    Semantic Search Engine:
-    1. Embed the query string.
-    2. Run a pgvector cosine-distance query against the materials table.
-    3. Return the top `limit` matches ranked by similarity.
-    """
     logger.info("GET /api/materials/search — query='%s', limit=%d", query, limit)
 
     if not query.strip():
@@ -271,10 +316,6 @@ def search_materials(
     summary="Aggregated metrics for the OmniMind Hub dashboard.",
 )
 def get_dashboard_stats() -> DashboardStats:
-    """
-    Aggregated Metrics Engine — executes four targeted queries and returns a
-    single unified payload ready to hydrate all dashboard visual components.
-    """
     logger.info("GET /api/dashboard/stats")
 
     sql_most_visited = """
@@ -323,11 +364,9 @@ def get_dashboard_stats() -> DashboardStats:
             detail="Failed to load dashboard statistics.",
         ) from exc
 
-    # Normalise tags in every result set
     for dataset in (most_visited, recently_uploaded, user_contributions):
         for row in dataset:
             row["tags"] = _parse_tags(row.get("tags"))
-            # Serialise datetime objects for JSON compatibility
             if "created_at" in row and hasattr(row["created_at"], "isoformat"):
                 row["created_at"] = row["created_at"].isoformat()
 
@@ -347,9 +386,6 @@ def get_dashboard_stats() -> DashboardStats:
     )
 
 
-# ---------------------------------------------------------------------------
-# Health Check
-# ---------------------------------------------------------------------------
 @app.get("/health", include_in_schema=False)
 def health_check() -> dict[str, str]:
     return {"status": "ok"}
