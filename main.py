@@ -46,7 +46,7 @@ app.add_middleware(
         "http://localhost:3000",
         "http://localhost:5173",
         "https://*.vercel.app",
-        "https://*.v0.dev",
+        "https://*.v0.dev","https://omnimind-frontend-production.up.railway.app",
     ],
     allow_credentials=True,
     allow_methods=["*"],

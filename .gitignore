@@ -1,0 +1,9 @@
+# Sensitive Credentials (CRITICAL)
+.env
+
+# Python Environment & Junk
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
